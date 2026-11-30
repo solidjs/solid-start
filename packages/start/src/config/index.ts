@@ -333,6 +333,7 @@ export function solidStart(options?: SolidStartOptions): Array<PluginOption> {
         server: "@solidjs/start/fns/server",
         client: "@solidjs/start/fns/client",
       },
+      appRoot: start.appRoot,
       filter: options?.serverFunctions?.filter,
     }),
     {
