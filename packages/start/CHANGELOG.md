@@ -1,5 +1,12 @@
 # @solidjs/start
 
+## 2.2.4
+
+### Patch Changes
+
+- Keep API handlers of page routes out of the client bundle.
+- Follow `appRoot` in the default server functions filter.
+
 ## 2.2.3
 
 ### Patch Changes
