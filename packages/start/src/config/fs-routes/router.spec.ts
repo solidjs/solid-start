@@ -82,6 +82,21 @@ describe("analyzeModule", () => {
 
     expect(router.toRoute(route)?.$component.pick).toEqual(["default", "$css"]);
   });
+
+  it("keeps API handlers of a page route out of the client page module", () => {
+    const route = writeRoute(`
+      export function helper() {}
+      export function GET() {}
+      export async function POST() {}
+      export default function Page() { return <main />; }
+    `);
+    const config = { dir: path.dirname(route), extensions: ["tsx"] };
+    const client = new SolidStartClientFileRouter(config).toRoute(route);
+    const server = new SolidStartServerFileRouter(config).toRoute(route);
+
+    expect(client?.$component.pick).toEqual(["helper", "default", "$css"]);
+    expect(client?.$component.pick).toEqual(server?.$component.pick);
+  });
 });
 
 describe("toPath", () => {

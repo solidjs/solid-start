@@ -62,7 +62,14 @@ export class SolidStartClientFileRouter extends BaseFileSystemRouter {
         page: true,
         $component: {
           src: src,
-          pick: [...localExportNames.filter(name => name !== "route"), "default", "$css"],
+          // API handlers run only on the server. Keeping them out of the page
+          // module keeps their code, and the modules they import, out of the
+          // client bundle.
+          pick: [
+            ...localExportNames.filter(name => name !== "route" && !HTTP_METHODS.includes(name)),
+            "default",
+            "$css",
+          ],
         },
         $$route: hasRouteConfig
           ? {

@@ -18,10 +18,11 @@ export async function getMessage() {
 }
 `;
 
-function clientTransform(filter?: ServerFunctionsFilter, projectRoot = root) {
+function clientTransform(filter?: ServerFunctionsFilter, appRoot?: string, projectRoot = root) {
   const plugins = serverFunctionsPlugin({
     manifest: "virtual:server-fn-manifest",
     runtime: { server: "virtual:server-runtime", client: "virtual:client-runtime" },
+    appRoot,
     filter,
   }) as any[];
   for (const plugin of plugins) plugin.configResolved?.({ root: projectRoot, mode: "production" });
@@ -54,6 +55,16 @@ describe("serverFunctionsPlugin", () => {
     expect(await transform(`${root}/scripts/message.ts`)).toBeNull();
   });
 
+  it("compiles server functions in the configured app root", async () => {
+    const transform = clientTransform(undefined, "./app");
+
+    const result = await transform(`${root}/app/functions/admin.ts`);
+
+    expect(result).not.toBeNull();
+    expect(result.code).not.toContain("hello");
+    expect(await transform(`${root}/src/message.ts`)).toBeNull();
+  });
+
   it("resolves relative filter patterns against the root", async () => {
     vi.spyOn(process, "cwd").mockReturnValue(linkedRoot);
     const transform = clientTransform({ include: "app/**/*.ts" });
@@ -65,9 +76,13 @@ describe("serverFunctionsPlugin", () => {
   it("gives the same function ids to the same code built in another directory", async () => {
     const otherRoot = normalizePath(join(tmpdir(), "solid-start-other", "app"));
 
-    const first = await clientTransform(undefined, root)(`${root}/src/message.ts`);
-    const second = await clientTransform(undefined, otherRoot)(`${otherRoot}/src/message.ts`);
-    const other = await clientTransform(undefined, root)(`${root}/src/other.ts`);
+    const first = await clientTransform()(`${root}/src/message.ts`);
+    const second = await clientTransform(
+      undefined,
+      undefined,
+      otherRoot,
+    )(`${otherRoot}/src/message.ts`);
+    const other = await clientTransform()(`${root}/src/other.ts`);
 
     expect(second.code).toBe(first.code);
     expect(other.code).not.toBe(first.code);

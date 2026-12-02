@@ -1,11 +1,12 @@
+import { join, relative } from "node:path";
 import {
   createFilter,
+  normalizePath,
   type EnvironmentModuleGraph,
   type FilterPattern,
   type Plugin,
   type ViteDevServer,
 } from "vite";
-import { relative } from "node:path";
 import fg from "fast-glob";
 import { compile, type CompileOptions } from "./compile.ts";
 import xxHash32 from "./xxhash32.ts";
@@ -21,11 +22,15 @@ export interface ServerFunctionsOptions {
     server: string;
     client: string;
   };
+  /**
+   * Directory holding the app's source, relative to the Vite root. The default
+   * `include` filter covers every module in it. Defaults to `./src`.
+   */
+  appRoot?: string;
   filter?: ServerFunctionsFilter;
 }
 
 const EXTENSIONS = "{jsx,tsx,ts,js,mjs,cjs,mts,cts}";
-const DEFAULT_INCLUDE = `src/**/*.${EXTENSIONS}`;
 const DEFAULT_EXCLUDE = `node_modules/**/*.${EXTENSIONS}`;
 const DIRECTIVE = "use server";
 
@@ -128,6 +133,10 @@ function invalidateModules(
 export function serverFunctionsPlugin(options: ServerFunctionsOptions): Plugin[] {
   let filter: ReturnType<typeof createFilter>;
 
+  // The default must follow `appRoot`: a "use server" module the filter skips
+  // is bundled for the client as is, server code included.
+  const defaultInclude = normalizePath(join(options.appRoot ?? "./src", `**/*.${EXTENSIONS}`));
+
   let env: CompileOptions["env"];
 
   // Function ids hash the module path relative to the root, so two builds of
@@ -187,7 +196,7 @@ export function serverFunctionsPlugin(options: ServerFunctionsOptions): Plugin[]
         // a working directory that reaches the project through a junction or
         // symlink would match no module.
         filter = createFilter(
-          options.filter?.include || DEFAULT_INCLUDE,
+          options.filter?.include || defaultInclude,
           options.filter?.exclude || DEFAULT_EXCLUDE,
           { resolve: config.root },
         );
@@ -233,7 +242,7 @@ export function serverFunctionsPlugin(options: ServerFunctionsOptions): Plugin[]
           let files = [...manifest.server].filter(file => fileHash(file) === hash);
           if (files.length === 0) {
             files = fg
-              .sync(DEFAULT_INCLUDE, { cwd: this.environment.config.root, absolute: true })
+              .sync(defaultInclude, { cwd: this.environment.config.root, absolute: true })
               .filter(file => filter(file) && fileHash(file) === hash);
           }
           return files.map(file => `import ${JSON.stringify(file)};`).join("\n") || "export {};";
