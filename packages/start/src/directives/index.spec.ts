@@ -18,10 +18,11 @@ export async function getMessage() {
 }
 `;
 
-function clientTransform(filter?: ServerFunctionsFilter) {
+function clientTransform(filter?: ServerFunctionsFilter, appRoot?: string) {
   const plugins = serverFunctionsPlugin({
     manifest: "virtual:server-fn-manifest",
     runtime: { server: "virtual:server-runtime", client: "virtual:client-runtime" },
+    appRoot,
     filter,
   }) as any[];
   for (const plugin of plugins) plugin.configResolved?.({ root, mode: "production" });
@@ -52,6 +53,16 @@ describe("serverFunctionsPlugin", () => {
     const transform = clientTransform();
 
     expect(await transform(`${root}/scripts/message.ts`)).toBeNull();
+  });
+
+  it("compiles server functions in the configured app root", async () => {
+    const transform = clientTransform(undefined, "./app");
+
+    const result = await transform(`${root}/app/functions/admin.ts`);
+
+    expect(result).not.toBeNull();
+    expect(result.code).not.toContain("hello");
+    expect(await transform(`${root}/src/message.ts`)).toBeNull();
   });
 
   it("resolves relative filter patterns against the root", async () => {
