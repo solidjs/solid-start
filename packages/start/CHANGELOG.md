@@ -1,5 +1,11 @@
 # @solidjs/start
 
+## 2.2.6
+
+### Patch Changes
+
+- Prune destructured exports of route files by name, including names with defaults and names in nested patterns.
+
 ## 2.2.5
 
 ### Patch Changes
