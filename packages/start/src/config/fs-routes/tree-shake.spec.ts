@@ -320,4 +320,171 @@ describe("treeShake", () => {
     expect(output).not.toContain("initializeSecret");
     expect(output).toContain("export const GET");
   });
+
+  describe("destructured exports", () => {
+    // Each entry wraps a binding target in one more level of pattern, with the
+    // initializer that gives the target its value.
+    const wrappers: Array<(target: string, value: string) => [target: string, value: string]> = [
+      (target, value) => [`{ key: ${target} }`, `{ key: ${value} }`],
+      (target, value) => [`{ key: ${target} = ${value} }`, "{}"],
+      (target, value) => [`[${target}]`, `[${value}]`],
+      (target, value) => [`[, ${target} = ${value}]`, "[]"],
+      (target, value) => [`[...[${target}]]`, `[${value}]`],
+    ];
+
+    function createPatterns(depth: number): Array<[target: string, value: string]> {
+      const patterns: Array<[string, string]> = [];
+      let current: Array<[string, string]> = [["POST", "createHandler(serverValue)"]];
+      for (let level = 0; level < depth; level++) {
+        const next: Array<[string, string]> = [];
+        for (const [target, value] of current) {
+          for (const wrap of wrappers) next.push(wrap(target, value));
+        }
+        patterns.push(...next);
+        current = next;
+      }
+      return patterns;
+    }
+
+    const patterns = createPatterns(3);
+
+    async function run(code: string, pick: string[]) {
+      const output = (await shake(code, pick))!;
+      return import(`data:text/javascript,${encodeURIComponent(output)}`);
+    }
+
+    it("removes everything only an unpicked name uses, for every pattern shape", async () => {
+      const kept: string[] = [];
+      for (const [target, value] of patterns) {
+        const declarations = [
+          `export const ${target} = ${value};`,
+          `const ${target} = ${value}; export { POST };`,
+        ];
+        for (const declaration of declarations) {
+          const output = await shake(
+            `
+              import { createHandler } from "./handler.ts";
+              const serverValue = "server value";
+              ${declaration}
+              export default () => "page";
+            `,
+            ["default", "$css"],
+          );
+          expect(output).toContain("export default");
+          if (/createHandler|serverValue|server value|POST/.test(output!)) kept.push(declaration);
+        }
+      }
+      expect(kept).toEqual([]);
+    });
+
+    it("keeps the value of a picked name, for every pattern shape", async () => {
+      for (const [target, value] of patterns) {
+        const module = await run(
+          `
+            const createHandler = value => () => value;
+            const serverValue = "server value";
+            export const ${target} = ${value};
+            export default () => "page";
+          `,
+          ["POST"],
+        );
+        expect(Object.keys(module), target).toEqual(["POST"]);
+        expect(module.POST(), target).toBe("server value");
+      }
+    });
+
+    it("removes a shorthand name and a rest", async () => {
+      const output = await shake(
+        `
+          import { createHandlers } from "./handler.ts";
+          export const { POST, ...GET } = createHandlers();
+          export default () => "page";
+        `,
+        ["default"],
+      );
+
+      expect(output).not.toMatch(/createHandlers|POST|GET/);
+    });
+
+    it("removes a pattern whose other names were never used", async () => {
+      const output = await shake(
+        `
+          import { createHandlers } from "./handler.ts";
+          const { other, POST } = createHandlers();
+          export { POST };
+          export default () => "page";
+        `,
+        ["default"],
+      );
+
+      expect(output).not.toMatch(/createHandlers|POST|other/);
+    });
+
+    it("removes an unreachable cycle through a pattern", async () => {
+      const output = await shake(
+        `
+          import { createHandlers } from "./handler.ts";
+          const list = () => [POST, GET];
+          export const { POST, GET } = createHandlers(list);
+          export default () => "page";
+        `,
+        ["default"],
+      );
+
+      expect(output).not.toMatch(/createHandlers|list|POST|GET/);
+    });
+
+    it("drops the default of an unpicked name next to a picked one", async () => {
+      const code = `
+        import { handler } from "./handler.ts";
+        export const { POST = handler, title } = { title: "title" };
+        export default () => title;
+      `;
+
+      const output = await shake(code, ["title", "default"]);
+
+      expect(output).not.toMatch(/handler|POST/);
+      const module = await run(code, ["title", "default"]);
+      expect(module.title).toBe("title");
+      expect(module.default()).toBe("title");
+    });
+
+    it("keeps array positions when removing an earlier element", async () => {
+      const module = await run(
+        `
+          export const [POST, title] = ["first", "second"];
+          export default () => title;
+        `,
+        ["default"],
+      );
+
+      expect(Object.keys(module)).toEqual(["default"]);
+      expect(module.default()).toBe("second");
+    });
+
+    it("keeps excluding a removed key from a rest that is still used", async () => {
+      const code = `
+        const fallback = "fallback";
+        export const { POST = fallback, ...rest } = { POST: "post", title: "title" };
+        export default () => rest;
+      `;
+
+      expect(await shake(code, ["default"])).not.toContain("fallback");
+      const module = await run(code, ["default"]);
+      expect(module.default()).toEqual({ title: "title" });
+    });
+
+    it("keeps an unpicked pattern that a picked export references", async () => {
+      const module = await run(
+        `
+          export const { helper } = { helper: () => "helped" };
+          export const GET = () => helper();
+        `,
+        ["GET"],
+      );
+
+      expect(Object.keys(module)).toEqual(["GET"]);
+      expect(module.GET()).toBe("helped");
+    });
+  });
 });

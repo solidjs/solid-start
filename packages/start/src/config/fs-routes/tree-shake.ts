@@ -112,6 +112,64 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
     }
     return false;
   }
+
+  /** Every name a declarator introduces, at any depth of its pattern. */
+  function getDeclaredIdentifiers(target: NodePath<any>) {
+    return Object.values(target.getBindingIdentifierPaths()) as NodePath<Identifier>[];
+  }
+
+  /**
+   * Removes the unused parts of a pattern that is still partly in use, along
+   * with their default values. The values the remaining names receive must not
+   * change, so array positions and the keys excluded from a rest stay.
+   */
+  function prunePattern(
+    target: NodePath<any>,
+    isUnused: (target: NodePath<any>) => boolean,
+  ): number {
+    if (target.isAssignmentPattern()) {
+      return prunePattern(target.get("left"), isUnused);
+    }
+    if (target.isRestElement()) {
+      return prunePattern(target.get("argument"), isUnused);
+    }
+    let count = 0;
+    if (target.isObjectPattern()) {
+      const properties = target.get("properties");
+      const rest = properties.find(property => property.isRestElement());
+      const keepKeys = rest !== undefined && !isUnused(rest);
+      for (const property of properties) {
+        const value = property.isObjectProperty()
+          ? (property.get("value") as NodePath<any>)
+          : property;
+        if (!isUnused(value)) {
+          count += prunePattern(value, isUnused);
+          continue;
+        }
+        ++count;
+        if (keepKeys && property.isObjectProperty()) {
+          property.node.shorthand = false;
+          value.replaceWith(target.scope.generateUidIdentifier("unused"));
+        } else {
+          property.remove();
+        }
+      }
+    } else if (target.isArrayPattern()) {
+      const { elements } = target.node;
+      for (const [index, element] of target.get("elements").entries()) {
+        if (!element.node) continue;
+        if (isUnused(element)) {
+          ++count;
+          elements[index] = null;
+        } else {
+          count += prunePattern(element, isUnused);
+        }
+      }
+      while (elements.length && elements[elements.length - 1] === null) elements.pop();
+    }
+    return count;
+  }
+
   function markFunction(path: any, state: any) {
     const ident = getIdentifier(path);
     if (ident && ident.node && isIdentifierReferenced(ident, true)) {
@@ -135,44 +193,10 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
           path.traverse(
             {
               VariableDeclarator(variablePath, variableState: any) {
-                if (variablePath.node.id.type === "Identifier") {
-                  const local = variablePath.get("id");
+                for (const local of getDeclaredIdentifiers(variablePath.get("id"))) {
                   if (isIdentifierReferenced(local, true)) {
                     variableState.refs.add(local);
                   }
-                } else if (variablePath.node.id.type === "ObjectPattern") {
-                  const pattern = variablePath.get("id");
-                  const properties = pattern.get("properties") as Array<NodePath>;
-                  properties.forEach(p => {
-                    const local = p.get(
-                      p.node.type === "ObjectProperty"
-                        ? "value"
-                        : p.node.type === "RestElement"
-                          ? "argument"
-                          : (() => {
-                              throw new Error("invariant");
-                            })(),
-                    );
-                    if (isIdentifierReferenced(local, true)) {
-                      variableState.refs.add(local);
-                    }
-                  });
-                } else if (variablePath.node.id.type === "ArrayPattern") {
-                  const pattern = variablePath.get("id");
-                  const elements = pattern.get("elements") as Array<NodePath>;
-                  elements.forEach(e => {
-                    let local: NodePath<any>;
-                    if (e.node && e.node.type === "Identifier") {
-                      local = e;
-                    } else if (e.node && e.node.type === "RestElement") {
-                      local = e.get("argument");
-                    } else {
-                      return;
-                    }
-                    if (isIdentifierReferenced(local, true)) {
-                      variableState.refs.add(local);
-                    }
-                  });
                 }
               },
               ExportDefaultDeclaration(exportNamedPath) {
@@ -237,12 +261,10 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
                   }
                   case "VariableDeclaration": {
                     const declNode = decl.node;
-                    // Destructuring declarators are conservatively treated as
-                    // picked (matching the previous behavior of leaving them
-                    // untouched).
-                    const isPicked = (d: (typeof declNode.declarations)[number]) =>
-                      d.id.type !== "Identifier" || state.opts.pick.includes(d.id.name);
-                    if (declNode.declarations.every(isPicked)) {
+                    const isPicked = (name: string) => state.opts.pick.includes(name);
+                    const getNames = (d: (typeof declNode.declarations)[number]) =>
+                      Object.keys(t.getBindingIdentifiers(d.id));
+                    if (declNode.declarations.every(d => getNames(d).every(isPicked))) {
                       break;
                     }
                     // Split into one declaration per declarator (preserving
@@ -250,17 +272,27 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
                     // Unpicked bindings are kept since picked exports may
                     // reference them; the sweep below removes them again if
                     // unreferenced.
-                    const statements = declNode.declarations.map(d => {
+                    const statements = declNode.declarations.flatMap(d => {
                       const single = t.variableDeclaration(declNode.kind, [d]);
                       single.declare = declNode.declare;
-                      return isPicked(d) ? t.exportNamedDeclaration(single, []) : single;
+                      const names = getNames(d);
+                      const picked = names.filter(isPicked);
+                      if (picked.length === names.length) {
+                        return [t.exportNamedDeclaration(single, [])];
+                      }
+                      if (!picked.length) return [single];
+                      // A pattern can declare both kinds. Export the picked
+                      // names separately so the rest can be pruned.
+                      const specifiers = picked.map(name =>
+                        t.exportSpecifier(t.identifier(name), t.identifier(name)),
+                      );
+                      return [single, t.exportNamedDeclaration(null, specifiers)];
                     });
                     const newPaths = exportNamedPath.replaceWithMultiple(statements);
                     for (const p of newPaths) {
                       if (!p.isVariableDeclaration()) continue;
                       for (const d of p.get("declarations")) {
-                        if (d.node.id.type === "Identifier") {
-                          const id = d.get("id") as NodePath<Identifier>;
+                        for (const id of getDeclaredIdentifiers(d.get("id"))) {
                           state.refs.add(id);
                           state.candidates.add(id);
                         }
@@ -316,11 +348,19 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
             if (binding) addOwner(tracked, binding, identifier.parentPath);
           }
           for (const identifier of state.candidates) {
-            if (!identifier.parentPath) continue;
+            // Names in a pattern share one initializer, so the declarator
+            // owns the references made anywhere inside it.
+            const owner =
+              identifier.parentPath?.isPattern() ||
+              identifier.parentPath?.isObjectProperty() ||
+              identifier.parentPath?.isRestElement()
+                ? identifier.findParent(parent => parent.isVariableDeclarator())
+                : identifier.parentPath;
+            if (!owner) continue;
             const binding = identifier.scope.getBinding(identifier.node.name);
             if (!binding) continue;
-            addOwner(tracked, binding, identifier.parentPath);
-            addOwner(candidateOwners, binding, identifier.parentPath);
+            addOwner(tracked, binding, owner);
+            addOwner(candidateOwners, binding, owner);
           }
 
           const dependencies = new Map<Binding, Set<Binding>>();
@@ -339,13 +379,15 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
             }
           }
 
-          const ownerBindings = new Map<NodePath, Binding>();
+          const ownerBindings = new Map<NodePath, Set<Binding>>();
           for (const [binding, owners] of tracked) {
             for (const owner of owners) {
-              ownerBindings.set(owner, binding);
+              const bindings = ownerBindings.get(owner) ?? new Set();
+              bindings.add(binding);
+              ownerBindings.set(owner, bindings);
             }
           }
-          const owningBinding = (reference: NodePath) => {
+          const owningBindings = (reference: NodePath) => {
             const owner = reference.find(parent => ownerBindings.has(parent));
             return owner && ownerBindings.get(owner);
           };
@@ -353,9 +395,9 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
           for (const target of tracked.keys()) {
             const references = target.constantViolations.concat(runtimeReferences(target));
             for (const reference of references) {
-              const source = owningBinding(reference);
-              if (source) dependencies.get(source)?.add(target);
-              else live.add(target);
+              const sources = owningBindings(reference);
+              if (!sources) live.add(target);
+              else for (const source of sources) dependencies.get(source)?.add(target);
             }
           }
 
@@ -374,9 +416,12 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
           );
           path.traverse({
             VariableDeclarator(variablePath) {
-              if (variablePath.node.id.type !== "Identifier") return;
-              const binding = variablePath.scope.getBinding(variablePath.node.id.name);
-              if (binding && deadCandidates.has(binding)) variablePath.remove();
+              const names = Object.keys(t.getBindingIdentifiers(variablePath.node.id));
+              const isDead = (name: string) => {
+                const binding = variablePath.scope.getBinding(name);
+                return binding !== undefined && deadCandidates.has(binding);
+              };
+              if (names.length && names.every(isDead)) variablePath.remove();
             },
           });
           for (const [candidate, owners] of candidateOwners) {
@@ -389,6 +434,14 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
           const refs = state.refs;
           const refNodes = new Set([...refs].map(ref => ref.node));
           let count = 0;
+          // Something this transform removed was the last user of the target.
+          const isUnused = (target: NodePath<any>) => {
+            const identifiers = getDeclaredIdentifiers(target);
+            return (
+              identifiers.some(identifier => refNodes.has(identifier.node)) &&
+              !identifiers.some(identifier => isIdentifierReferenced(identifier))
+            );
+          };
           const sweepFunction = (sweepPath: any) => {
             const ident = getIdentifier(sweepPath);
             if (ident && ident.node && refNodes.has(ident.node) && !isIdentifierReferenced(ident)) {
@@ -418,55 +471,12 @@ function treeShakeTransform({ types: t }: typeof Babel): PluginObj<State> {
             count = 0;
             path.traverse({
               VariableDeclarator(variablePath) {
-                if (variablePath.node.id.type === "Identifier") {
-                  const local = variablePath.get("id");
-                  if (refNodes.has(local.node) && !isIdentifierReferenced(local)) {
-                    ++count;
-                    variablePath.remove();
-                  }
-                } else if (variablePath.node.id.type === "ObjectPattern") {
-                  const pattern = variablePath.get("id");
-                  const beforeCount = count;
-                  const properties = pattern.get("properties");
-                  properties.forEach(p => {
-                    const local = p.get(
-                      p.node.type === "ObjectProperty"
-                        ? "value"
-                        : p.node.type === "RestElement"
-                          ? "argument"
-                          : (() => {
-                              throw new Error("invariant");
-                            })(),
-                    );
-                    if (refNodes.has(local.node) && !isIdentifierReferenced(local)) {
-                      ++count;
-                      p.remove();
-                    }
-                  });
-                  if (beforeCount !== count && pattern.get("properties").length < 1) {
-                    variablePath.remove();
-                  }
-                } else if (variablePath.node.id.type === "ArrayPattern") {
-                  const pattern = variablePath.get("id");
-                  const beforeCount = count;
-                  const elements = pattern.get("elements");
-                  elements.forEach(e => {
-                    let local: NodePath<any> | undefined;
-                    if (e.node && e.node.type === "Identifier") {
-                      local = e;
-                    } else if (e.node && e.node.type === "RestElement") {
-                      local = e.get("argument");
-                    } else {
-                      return;
-                    }
-                    if (refNodes.has(local.node) && !isIdentifierReferenced(local)) {
-                      ++count;
-                      e.remove();
-                    }
-                  });
-                  if (beforeCount !== count && pattern.get("elements").length < 1) {
-                    variablePath.remove();
-                  }
+                const target = variablePath.get("id") as NodePath<any>;
+                if (isUnused(target)) {
+                  ++count;
+                  variablePath.remove();
+                } else {
+                  count += prunePattern(target, isUnused);
                 }
               },
               FunctionDeclaration: sweepFunction,
