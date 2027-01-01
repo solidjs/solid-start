@@ -1,5 +1,11 @@
 # @solidjs/start
 
+## 2.2.7
+
+### Patch Changes
+
+- 476eb64: fix(start): emit development server CSS asset ids and urls as string literals
+
 ## 2.2.6
 
 ### Patch Changes
