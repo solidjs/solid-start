@@ -16,6 +16,25 @@ export function createStyleFilter(options?: StyleFilterOptions) {
   return createFilter(options?.include || [], options?.exclude || DEFAULT_STYLE_EXCLUDE);
 }
 
+// Build the dev-only virtual module that lists a route's CSS assets. The module
+// ids and urls can carry a query string that originates from the request, so
+// they are emitted as JSON string literals and never interpolated as raw code.
+export function buildCssAssetsModule(styles: Record<string, string>): string {
+  const cssAssets: string[] = [];
+  for (const [key, value] of Object.entries(styles)) {
+    cssAssets.push(`{
+						tag: "style",
+						attrs: {
+							type: "text/css",
+							"data-vite-dev-id": ${JSON.stringify(wrapId(key))},
+							"data-vite-ref": "0",
+						},
+						children: () => import(${JSON.stringify(wrapId(value) + "?inline")}).then(mod => mod.default),
+					}`);
+  }
+  return `export default [${cssAssets.join(",")}]`;
+}
+
 export function manifest(start: SolidStartOptions): PluginOption {
   let devServer: ViteDevServer = undefined!;
 
@@ -131,19 +150,7 @@ export function manifest(start: SolidStartOptions): PluginOption {
           const env = devServer.environments["ssr"];
           const styles = await findStylesInModuleGraph(env, id, styleFilter);
 
-          const cssAssets = Object.entries(styles).map(
-            ([key, value]) => `{
-						tag: "style",
-						attrs: {
-							type: "text/css",
-							"data-vite-dev-id": "${wrapId(key)}",
-							"data-vite-ref": "0",
-						},
-						children: () => import("${wrapId(value)}?inline").then(mod => mod.default),
-					}`,
-          );
-
-          return `export default [${cssAssets.join(",")}]`;
+          return buildCssAssetsModule(styles);
         }
       }
     },
